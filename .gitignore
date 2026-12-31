@@ -1,0 +1,6 @@
+.DS_Store
+xcuserdata/
+DerivedData/
+target/
+# Built by build-core.sh
+app/VantakeyCore.xcframework/

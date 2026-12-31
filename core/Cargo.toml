@@ -1,0 +1,32 @@
+[package]
+name = "vantakey-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Encryption engine for Vantakey"
+publish = false
+
+[lib]
+name = "vantakey_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+pgp = { path = "../vendor/pgp", default-features = false, features = ["pqc"] }
+rand = "0.10"
+zeroize = "1"
+zxcvbn = { version = "3", default-features = false }
+raptorq = "2"
+qrcodegen = "1.8"
+sha2 = "0.11"
+
+[dev-dependencies]
+rqrr = { version = "0.11", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"
+# Panics are caught at the boundary with Swift, so they must unwind.
+panic = "unwind"
+overflow-checks = true
