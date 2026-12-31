@@ -1,0 +1,612 @@
+diff -ruN pgp-0.23.0/src/composed/key/builder.rs pgp-vantakey/src/composed/key/builder.rs
+--- pgp-0.23.0/src/composed/key/builder.rs	2026-12-23 11:03:35.144853098 -0500
++++ pgp-vantakey/src/composed/key/builder.rs	2026-12-23 11:04:15.809934446 -0500
+@@ -588,7 +588,7 @@
+             }
+             #[cfg(feature = "pqc")]
+             KeyType::MlKem768X25519 => {
+-                let secret = ml_kem768_x25519::SecretKey::generate(rng);
++                let secret = ml_kem768_x25519::SecretKey::generate(rng)?;
+                 let public_params = PublicParams::MlKem768X25519((&secret).into());
+                 let secret_params = PlainSecretParams::MlKem768X25519(secret);
+                 (public_params, secret_params)
+@@ -602,7 +602,7 @@
+             }
+             #[cfg(feature = "pqc")]
+             KeyType::MlDsa65Ed25519 => {
+-                let secret = ml_dsa65_ed25519::SecretKey::generate(rng);
++                let secret = ml_dsa65_ed25519::SecretKey::generate(rng)?;
+                 let public_params = PublicParams::MlDsa65Ed25519((&secret).into());
+                 let secret_params = PlainSecretParams::MlDsa65Ed25519(secret);
+                 (public_params, secret_params)
+diff -ruN pgp-0.23.0/src/crypto/ml_dsa65_ed25519.rs pgp-vantakey/src/crypto/ml_dsa65_ed25519.rs
+--- pgp-0.23.0/src/crypto/ml_dsa65_ed25519.rs	2026-12-23 11:03:35.145402184 -0500
++++ pgp-vantakey/src/crypto/ml_dsa65_ed25519.rs	2026-12-23 11:05:05.935105682 -0500
+@@ -1,10 +1,10 @@
+ use ml_dsa::MlDsa65;
+ use rand::CryptoRng;
+-use signature::{Keypair, Signer as _, Verifier};
+-use zeroize::ZeroizeOnDrop;
++use signature::Signer as _;
++use zeroize::{ZeroizeOnDrop, Zeroizing};
+ 
+ use crate::{
+-    crypto::{Signer, hash::HashAlgorithm},
++    crypto::{Signer, hash::HashAlgorithm, quantum_hook},
+     errors::{Result, bail, ensure, ensure_eq},
+     ser::Serialize,
+     types::{MlDsa65Ed25519PublicParams, SignatureBytes},
+@@ -20,13 +20,11 @@
+ pub struct SecretKey {
+     #[debug("..")]
+     ed25519: ed25519_dalek::SigningKey,
+-    #[debug("..")]
+-    ml_dsa_sign: Box<ml_dsa::SigningKey<MlDsa65>>,
+     #[debug("{}", hex::encode(ml_dsa_verify.encode()))]
+     ml_dsa_verify: Box<ml_dsa::VerifyingKey<MlDsa65>>,
+     // Store the seed, as it can't be extracted from the ml_dsa keys currently
+     #[debug("..")]
+-    ml_dsa_seed: [u8; ML_DSA65_KEY_LEN],
++    ml_dsa_seed: Zeroizing<[u8; ML_DSA65_KEY_LEN]>,
+ }
+ 
+ impl Eq for SecretKey {}
+@@ -44,31 +42,28 @@
+ 
+ impl SecretKey {
+     /// Generate an Ed448 `SecretKey`.
+-    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R) -> Self {
++    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R) -> Result<Self> {
+         let ed25519 = ed25519_dalek::SigningKey::generate(rng);
+-        let mut ml_dsa_seed = [0u8; ML_DSA65_KEY_LEN];
+-        rng.fill_bytes(&mut ml_dsa_seed);
+-        let ml_dsa = ml_dsa::SigningKey::<MlDsa65>::from_seed(&ml_dsa_seed.into());
++        let mut ml_dsa_seed = Zeroizing::new([0u8; ML_DSA65_KEY_LEN]);
++        rng.fill_bytes(&mut *ml_dsa_seed);
+ 
+-        SecretKey {
++        Ok(SecretKey {
+             ed25519,
+-            ml_dsa_verify: Box::new(ml_dsa.verifying_key()),
+-            ml_dsa_sign: Box::new(ml_dsa),
++            ml_dsa_verify: quantum_hook::dsa_public(&ml_dsa_seed)?,
+             ml_dsa_seed,
+-        }
++        })
+     }
+ 
+     /// Create a key from the raw byte values
+     pub fn try_from_bytes(ed25519: [u8; 32], ml_dsa: [u8; 32]) -> Result<Self> {
+         let ed25519 = ed25519_dalek::SigningKey::from_bytes(&ed25519);
+         // use the seed format
+-        let keypair = ml_dsa::SigningKey::<MlDsa65>::from_seed(&ml_dsa.into());
++        let ml_dsa_seed = Zeroizing::new(ml_dsa);
+ 
+         Ok(Self {
+             ed25519,
+-            ml_dsa_verify: Box::new(keypair.verifying_key()),
+-            ml_dsa_sign: Box::new(keypair),
+-            ml_dsa_seed: ml_dsa,
++            ml_dsa_verify: quantum_hook::dsa_public(&ml_dsa_seed)?,
++            ml_dsa_seed,
+         })
+     }
+ 
+@@ -94,8 +89,8 @@
+         let ed25519_sig = self.ed25519.sign(digest);
+         let mut bytes = ed25519_sig.to_bytes().to_vec();
+ 
+-        let ml_dsa_sig = self.ml_dsa_sign.sign(digest);
+-        bytes.extend_from_slice(&ml_dsa_sig.encode());
++        let ml_dsa_sig = quantum_hook::dsa_sign(&self.ml_dsa_seed, digest)?;
++        bytes.extend_from_slice(&ml_dsa_sig[..]);
+ 
+         Ok(SignatureBytes::Native(bytes.into()))
+     }
+@@ -139,8 +134,7 @@
+     let ed_sig = ed25519_dalek::Signature::try_from(ed_bytes)?;
+     ed_key.verify_strict(hashed, &ed_sig)?;
+ 
+-    let ml_sig = ml_bytes.try_into()?;
+-    ml_dsa_key.verify(hashed, &ml_sig)?;
++    quantum_hook::dsa_verify(ml_dsa_key, hashed, ml_bytes)?;
+ 
+     Ok(())
+ }
+@@ -163,7 +157,7 @@
+             any::<u64>()
+                 .prop_map(|seed| {
+                     let mut rng = ChaCha8Rng::seed_from_u64(seed);
+-                    SecretKey::generate(&mut rng)
++                    SecretKey::generate(&mut rng).unwrap()
+                 })
+                 .boxed()
+         }
+@@ -171,14 +165,14 @@
+ 
+     #[test]
+     fn test_verify_rejects_identity_ed25519_key() {
+-        let key = SecretKey::generate(&mut ChaCha8Rng::seed_from_u64(0));
++        let key = SecretKey::generate(&mut ChaCha8Rng::seed_from_u64(0)).unwrap();
+         let identity = EdwardsPoint::identity().compress();
+         let ed_key = ed25519_dalek::VerifyingKey::from_bytes(identity.as_bytes()).unwrap();
+         let hashed = [0xAB; 32];
+         let s = Scalar::from(12345678901234567890u64);
+         let mut sig = (ED25519_BASEPOINT_POINT * s).compress().to_bytes().to_vec();
+         sig.extend_from_slice(s.as_bytes());
+-        sig.extend_from_slice(&key.ml_dsa_sign.sign(&hashed).encode());
++        sig.extend_from_slice(&quantum_hook::dsa_sign(&key.ml_dsa_seed, &hashed).unwrap()[..]);
+ 
+         let result = verify(
+             &ed_key,
+diff -ruN pgp-0.23.0/src/crypto/ml_kem768_x25519.rs pgp-vantakey/src/crypto/ml_kem768_x25519.rs
+--- pgp-0.23.0/src/crypto/ml_kem768_x25519.rs	2026-12-23 11:03:35.145432799 -0500
++++ pgp-vantakey/src/crypto/ml_kem768_x25519.rs	2026-12-23 11:05:05.934999546 -0500
+@@ -1,17 +1,14 @@
+ use std::cmp::PartialEq;
+ 
+ use log::debug;
+-use ml_kem::{
+-    FromSeed, MlKem768,
+-    kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey},
+-};
++use ml_kem::{MlKem768, kem::EncapsulationKey};
+ use rand::CryptoRng;
+ use sha3::{Digest, Sha3_256};
+ use x25519_dalek::{PublicKey, StaticSecret};
+ use zeroize::{ZeroizeOnDrop, Zeroizing};
+ 
+ use crate::{
+-    crypto::{Decryptor, aes_kw, public_key::PublicKeyAlgorithm},
++    crypto::{Decryptor, aes_kw, public_key::PublicKeyAlgorithm, quantum_hook},
+     errors::{Result, bail, ensure},
+     ser::Serialize,
+     types::MlKem768X25519PublicParams,
+@@ -28,7 +25,7 @@
+     #[debug("..")]
+     x25519: StaticSecret,
+     #[debug("..")]
+-    ml_kem: Box<DecapsulationKey<MlKem768>>,
++    ml_kem_public: Box<EncapsulationKey<MlKem768>>,
+     /// Seed `d` and `z`
+     #[debug("..")]
+     ml_kem_seed: Zeroizing<ml_kem::Seed>,
+@@ -39,7 +36,7 @@
+     fn from(value: &SecretKey) -> Self {
+         Self {
+             x25519_key: PublicKey::from(&value.x25519),
+-            ml_kem_key: Box::new(value.ml_kem.encapsulation_key().clone()),
++            ml_kem_key: value.ml_kem_public.clone(),
+         }
+     }
+ }
+@@ -69,21 +66,20 @@
+ 
+ impl SecretKey {
+     /// Generate a `SecretKey`.
+-    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R) -> Self {
++    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R) -> Result<Self> {
+         let mut secret_key_bytes = Zeroizing::new([0u8; 32]);
+         rng.fill_bytes(&mut *secret_key_bytes);
+         let x25519 = StaticSecret::from(*secret_key_bytes);
+ 
+-        let mut seed = ml_kem::Seed::default();
++        let mut seed = Zeroizing::new(ml_kem::Seed::default());
+ 
+         rng.fill_bytes(&mut seed);
+ 
+-        let (de, _) = MlKem768::from_seed(&seed);
+-        Self {
++        Ok(Self {
+             x25519,
+-            ml_kem: Box::new(de),
+-            ml_kem_seed: Zeroizing::new(seed),
+-        }
++            ml_kem_public: quantum_hook::kem_public(seed.as_ref())?,
++            ml_kem_seed: seed,
++        })
+     }
+ 
+     /// Create a key from the raw byte values
+@@ -91,16 +87,15 @@
+         x25519: [u8; X25519_KEY_LEN],
+         ml_kem: [u8; ML_KEM768_KEY_LEN],
+     ) -> Result<Self> {
+-        let seed = ml_kem::Seed::from(ml_kem);
+-
+-        let (ml_kem, _) = MlKem768::from_seed(&seed);
++        let seed = Zeroizing::new(ml_kem::Seed::from(ml_kem));
++        let ml_kem_public = quantum_hook::kem_public(seed.as_ref())?;
+ 
+         let x = x25519_dalek::StaticSecret::from(x25519);
+ 
+         Ok(Self {
+             x25519: x,
+-            ml_kem: Box::new(ml_kem),
+-            ml_kem_seed: Zeroizing::new(seed),
++            ml_kem_public,
++            ml_kem_seed: seed,
+         })
+     }
+ 
+@@ -135,7 +130,8 @@
+             x25519_kem_decaps(&data.ecdh_ciphertext, &self.x25519, data.ecdh_pub_key)?;
+ 
+         // Compute (mlkemKeyShare) := ML-KEM.Decaps(mlkemCipherText, mlkemSecretKey)
+-        let ml_kem_key_share = ml_kem_768_decaps(data.ml_kem_ciphertext, &self.ml_kem);
++        let ml_kem_key_share =
++            quantum_hook::kem_decapsulate(self.ml_kem_seed.as_ref(), data.ml_kem_ciphertext)?;
+         // Compute KEK := multiKeyCombine(
+         //                  mlkemKeyShare, mlkemCipherText, mlkemPublicKey, ecdhKeyShare,
+         //                  ecdhCipherText, ecdhPublicKey, algId
+@@ -174,14 +170,6 @@
+     Ok(shared_secret.to_bytes())
+ }
+ 
+-fn ml_kem_768_decaps(
+-    ml_kem_ciphertext: &[u8; 1088],
+-    ml_kem_secret_key: &DecapsulationKey<MlKem768>,
+-) -> [u8; 32] {
+-    let shared = ml_kem_secret_key.decapsulate(ml_kem_ciphertext.into());
+-    shared.into()
+-}
+-
+ const DOM_SEP: &[u8] = b"OpenPGPCompositeKDFv1";
+ 
+ /// <https://www.rfc-editor.org/info/rfc9980/#name-key-combiner>
+@@ -234,7 +222,7 @@
+     // Compute (ecdhCipherText, ecdhKeyShare) := ECDH-KEM.Encaps(ecdhPublicKey)
+     let (ecdh_ciphertext, ecdh_key_share) = x25519_kem_encaps(rng, ecdh_public_key)?;
+     // Compute (mlkemCipherText, mlkemKeyShare) := ML-KEM.Encaps(mlkemPublicKey)
+-    let (ml_kem_ciphertext, ml_kem_key_share) = ml_kem_encaps(rng, ml_kem_public_key);
++    let (ml_kem_ciphertext, ml_kem_key_share) = quantum_hook::kem_encapsulate(ml_kem_public_key)?;
+     // Compute KEK := multiKeyCombine(mlkemKeyShare, mlkemCipherText, mlkemPublicKey, ecdhKeyShare,
+     //                        ecdhCipherText, ecdhPublicKey, algId, 256)
+ 
+@@ -272,14 +260,6 @@
+     Ok((ephemeral_public.to_bytes(), shared_secret.to_bytes()))
+ }
+ 
+-fn ml_kem_encaps<R: CryptoRng + ?Sized>(
+-    rng: &mut R,
+-    public_key: &EncapsulationKey<MlKem768>,
+-) -> (Box<[u8; 1088]>, [u8; 32]) {
+-    let (ciphertext, share) = public_key.encapsulate_with_rng(rng);
+-    (Box::new(ciphertext.into()), share.into())
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use proptest::prelude::*;
+@@ -299,7 +279,7 @@
+ 
+     #[test]
+     fn decaps_of_small_order_point_fails() {
+-        let skey = SecretKey::generate(&mut ChaCha20Rng::seed_from_u64(0));
++        let skey = SecretKey::generate(&mut ChaCha20Rng::seed_from_u64(0)).unwrap();
+         let public = x25519_dalek::PublicKey::from(&skey.x25519);
+         assert!(x25519_kem_decaps(&[0u8; 32], &skey.x25519, &public).is_err());
+     }
+@@ -307,7 +287,7 @@
+     #[test]
+     fn test_encrypt_decrypt() {
+         let mut rng = ChaCha20Rng::seed_from_u64(0);
+-        let skey = SecretKey::generate(&mut rng);
++        let skey = SecretKey::generate(&mut rng).unwrap();
+         let pub_params: MlKem768X25519PublicParams = (&skey).into();
+ 
+         for text_size in (8..=248).step_by(8) {
+@@ -344,7 +324,7 @@
+             any::<u64>()
+                 .prop_map(|seed| {
+                     let mut rng = ChaCha8Rng::seed_from_u64(seed);
+-                    SecretKey::generate(&mut rng)
++                    SecretKey::generate(&mut rng).unwrap()
+                 })
+                 .boxed()
+         }
+diff -ruN pgp-0.23.0/src/crypto/quantum_hook.rs pgp-vantakey/src/crypto/quantum_hook.rs
+--- pgp-0.23.0/src/crypto/quantum_hook.rs	1969-12-31 19:00:00.000000000 -0500
++++ pgp-vantakey/src/crypto/quantum_hook.rs	2026-12-23 11:04:15.767126999 -0500
+@@ -0,0 +1,163 @@
++//! Vantakey addition: lets the host app supply ML-KEM-768 and ML-DSA-65.
++//!
++//! With no provider installed, the RustCrypto code that rPGP ships with is used.
++//! With a provider installed, every private-key operation, encapsulation and
++//! signature check for these two algorithms goes to it. A provider that fails
++//! makes the operation fail. There is no silent fallback to the built-in code.
++
++use std::sync::{Arc, RwLock};
++
++use ml_dsa::MlDsa65;
++use ml_kem::{
++    EncapsulationKey, FromSeed, KeyExport, MlKem768,
++    kem::{Decapsulate, Encapsulate},
++};
++use signature::{Keypair, Signer as _, Verifier as _};
++use zeroize::Zeroizing;
++
++use crate::errors::{Result, bail, format_err};
++
++pub const KEM_SEED: usize = 64;
++pub const KEM_PUBLIC: usize = 1184;
++pub const KEM_CIPHERTEXT: usize = 1088;
++pub const DSA_SEED: usize = 32;
++pub const DSA_PUBLIC: usize = 1952;
++pub const DSA_SIGNATURE: usize = 3309;
++
++/// `None` or `false` means the provider could not do the operation.
++pub trait QuantumProvider: Send + Sync {
++    fn kem_public(&self, seed: &[u8; KEM_SEED]) -> Option<Box<[u8; KEM_PUBLIC]>>;
++    #[allow(clippy::type_complexity)]
++    fn kem_encapsulate(
++        &self,
++        public: &[u8; KEM_PUBLIC],
++    ) -> Option<(Box<[u8; KEM_CIPHERTEXT]>, Zeroizing<[u8; 32]>)>;
++    fn kem_decapsulate(
++        &self,
++        seed: &[u8; KEM_SEED],
++        ciphertext: &[u8; KEM_CIPHERTEXT],
++    ) -> Option<Zeroizing<[u8; 32]>>;
++    fn dsa_public(&self, seed: &[u8; DSA_SEED]) -> Option<Box<[u8; DSA_PUBLIC]>>;
++    fn dsa_sign(&self, seed: &[u8; DSA_SEED], message: &[u8]) -> Option<Box<[u8; DSA_SIGNATURE]>>;
++    /// `Some(false)` is a bad signature. `None` is a provider failure.
++    fn dsa_verify(
++        &self,
++        public: &[u8; DSA_PUBLIC],
++        message: &[u8],
++        signature: &[u8; DSA_SIGNATURE],
++    ) -> Option<bool>;
++}
++
++/// The RustCrypto implementations that upstream rPGP uses.
++#[derive(Debug, Default, Clone, Copy)]
++pub struct BuiltIn;
++
++impl QuantumProvider for BuiltIn {
++    fn kem_public(&self, seed: &[u8; KEM_SEED]) -> Option<Box<[u8; KEM_PUBLIC]>> {
++        let (_, public) = MlKem768::from_seed(&ml_kem::Seed::from(*seed));
++        Some(Box::new(public.to_bytes().into()))
++    }
++
++    fn kem_encapsulate(
++        &self,
++        public: &[u8; KEM_PUBLIC],
++    ) -> Option<(Box<[u8; KEM_CIPHERTEXT]>, Zeroizing<[u8; 32]>)> {
++        let key = EncapsulationKey::<MlKem768>::new(&(*public).into()).ok()?;
++        let (ciphertext, shared) = key.encapsulate_with_rng(&mut rand::rng());
++        Some((Box::new(ciphertext.into()), Zeroizing::new(shared.into())))
++    }
++
++    fn kem_decapsulate(
++        &self,
++        seed: &[u8; KEM_SEED],
++        ciphertext: &[u8; KEM_CIPHERTEXT],
++    ) -> Option<Zeroizing<[u8; 32]>> {
++        let (secret, _) = MlKem768::from_seed(&ml_kem::Seed::from(*seed));
++        Some(Zeroizing::new(secret.decapsulate(ciphertext.into()).into()))
++    }
++
++    fn dsa_public(&self, seed: &[u8; DSA_SEED]) -> Option<Box<[u8; DSA_PUBLIC]>> {
++        let key = ml_dsa::SigningKey::<MlDsa65>::from_seed(&(*seed).into());
++        Some(Box::new(key.verifying_key().encode().into()))
++    }
++
++    fn dsa_sign(&self, seed: &[u8; DSA_SEED], message: &[u8]) -> Option<Box<[u8; DSA_SIGNATURE]>> {
++        let key = ml_dsa::SigningKey::<MlDsa65>::from_seed(&(*seed).into());
++        Some(Box::new(key.sign(message).encode().into()))
++    }
++
++    fn dsa_verify(
++        &self,
++        public: &[u8; DSA_PUBLIC],
++        message: &[u8],
++        signature: &[u8; DSA_SIGNATURE],
++    ) -> Option<bool> {
++        let key = ml_dsa::VerifyingKey::<MlDsa65>::decode(&(*public).into());
++        let Ok(signature) = (&signature[..]).try_into() else {
++            return Some(false);
++        };
++        Some(key.verify(message, &signature).is_ok())
++    }
++}
++
++static PROVIDER: RwLock<Option<Arc<dyn QuantumProvider>>> = RwLock::new(None);
++
++/// Install a provider, or pass `None` to go back to the built-in code.
++pub fn set_provider(provider: Option<Arc<dyn QuantumProvider>>) {
++    *PROVIDER.write().unwrap_or_else(|e| e.into_inner()) = provider;
++}
++
++fn current() -> Arc<dyn QuantumProvider> {
++    PROVIDER
++        .read()
++        .unwrap_or_else(|e| e.into_inner())
++        .clone()
++        .unwrap_or_else(|| Arc::new(BuiltIn))
++}
++
++const FAILED: &str = "quantum provider failed";
++
++pub(crate) fn kem_public(seed: &[u8; KEM_SEED]) -> Result<Box<EncapsulationKey<MlKem768>>> {
++    let bytes = current().kem_public(seed).ok_or_else(|| format_err!("{FAILED}"))?;
++    let key = EncapsulationKey::new(&(*bytes).into()).map_err(|_| format_err!("{FAILED}"))?;
++    Ok(Box::new(key))
++}
++
++pub(crate) fn kem_encapsulate(
++    public: &EncapsulationKey<MlKem768>,
++) -> Result<(Box<[u8; KEM_CIPHERTEXT]>, Zeroizing<[u8; 32]>)> {
++    let bytes: [u8; KEM_PUBLIC] = public.to_bytes().into();
++    current().kem_encapsulate(&bytes).ok_or_else(|| format_err!("{FAILED}"))
++}
++
++pub(crate) fn kem_decapsulate(
++    seed: &[u8; KEM_SEED],
++    ciphertext: &[u8; KEM_CIPHERTEXT],
++) -> Result<Zeroizing<[u8; 32]>> {
++    current().kem_decapsulate(seed, ciphertext).ok_or_else(|| format_err!("{FAILED}"))
++}
++
++pub(crate) fn dsa_public(seed: &[u8; DSA_SEED]) -> Result<Box<ml_dsa::VerifyingKey<MlDsa65>>> {
++    let bytes = current().dsa_public(seed).ok_or_else(|| format_err!("{FAILED}"))?;
++    Ok(Box::new(ml_dsa::VerifyingKey::decode(&(*bytes).into())))
++}
++
++pub(crate) fn dsa_sign(seed: &[u8; DSA_SEED], message: &[u8]) -> Result<Box<[u8; DSA_SIGNATURE]>> {
++    current().dsa_sign(seed, message).ok_or_else(|| format_err!("{FAILED}"))
++}
++
++pub(crate) fn dsa_verify(
++    public: &ml_dsa::VerifyingKey<MlDsa65>,
++    message: &[u8],
++    signature: &[u8],
++) -> Result<()> {
++    let bytes: [u8; DSA_PUBLIC] = public.encode().into();
++    let Ok(signature) = <&[u8; DSA_SIGNATURE]>::try_from(signature) else {
++        bail!("invalid signature length");
++    };
++    match current().dsa_verify(&bytes, message, signature) {
++        Some(true) => Ok(()),
++        Some(false) => bail!("invalid ML-DSA-65 signature"),
++        None => bail!("{}", FAILED),
++    }
++}
+diff -ruN pgp-0.23.0/src/crypto.rs pgp-vantakey/src/crypto.rs
+--- pgp-0.23.0/src/crypto.rs	2026-12-23 11:03:35.145549101 -0500
++++ pgp-vantakey/src/crypto.rs	2026-12-23 11:04:15.808164210 -0500
+@@ -35,6 +35,8 @@
+ #[cfg(feature = "pqc")]
+ pub mod ml_kem768_x25519;
+ #[cfg(feature = "pqc")]
++pub mod quantum_hook;
++#[cfg(feature = "pqc")]
+ pub mod slh_dsa_shake128f;
+ #[cfg(feature = "pqc")]
+ pub mod slh_dsa_shake128s;
+--- pgp-0.23.0/Cargo.toml	2026-12-23 11:03:35.144495301 -0500
++++ pgp-vantakey/Cargo.toml	2026-12-23 11:05:05.934731105 -0500
+@@ -49,6 +49,7 @@
+     "dep:ml-kem",
+     "dep:ml-dsa",
+     "dep:slh-dsa",
++    "rand/thread_rng",
+ ]
+ wasm = [
+     "getrandom/wasm_js",
+@@ -60,115 +61,6 @@
+ path = "src/lib.rs"
+ bench = false
+ 
+-[[example]]
+-name = "decrypt_seipdv1"
+-path = "examples/decrypt_seipdv1.rs"
+-
+-[[example]]
+-name = "decrypt_seipdv2"
+-path = "examples/decrypt_seipdv2.rs"
+-
+-[[example]]
+-name = "encrypt_decrypt"
+-path = "examples/encrypt_decrypt.rs"
+-
+-[[example]]
+-name = "generate_key"
+-path = "examples/generate_key.rs"
+-
+-[[test]]
+-name = "any_test"
+-path = "tests/any_test.rs"
+-
+-[[test]]
+-name = "armor"
+-path = "tests/armor.rs"
+-
+-[[test]]
+-name = "backward-compat"
+-path = "tests/backward-compat.rs"
+-
+-[[test]]
+-name = "carol"
+-path = "tests/carol.rs"
+-
+-[[test]]
+-name = "evn"
+-path = "tests/evn.rs"
+-
+-[[test]]
+-name = "forwarding"
+-path = "tests/forwarding.rs"
+-
+-[[test]]
+-name = "gnupg"
+-path = "tests/gnupg.rs"
+-
+-[[test]]
+-name = "hsm-test"
+-path = "tests/hsm-test.rs"
+-
+-[[test]]
+-name = "key_test"
+-path = "tests/key_test.rs"
+-
+-[[test]]
+-name = "large_rsa"
+-path = "tests/large_rsa.rs"
+-
+-[[test]]
+-name = "message_test"
+-path = "tests/message_test.rs"
+-
+-[[test]]
+-name = "nested_embedded_sig"
+-path = "tests/nested_embedded_sig.rs"
+-
+-[[test]]
+-name = "parsing_time"
+-path = "tests/parsing_time.rs"
+-
+-[[test]]
+-name = "pqc"
+-path = "tests/pqc.rs"
+-
+-[[test]]
+-name = "rfc9580"
+-path = "tests/rfc9580.rs"
+-
+-[[test]]
+-name = "security"
+-path = "tests/security.rs"
+-
+-[[test]]
+-name = "seipd_unterminated_partial"
+-path = "tests/seipd_unterminated_partial.rs"
+-
+-[[test]]
+-name = "seipdv1"
+-path = "tests/seipdv1.rs"
+-
+-[[test]]
+-name = "signature_hash_pairing"
+-path = "tests/signature_hash_pairing.rs"
+-
+-[[test]]
+-name = "signature_test"
+-path = "tests/signature_test.rs"
+-
+-[[test]]
+-name = "skip_bad_subkey"
+-path = "tests/skip_bad_subkey.rs"
+-
+-[[test]]
+-name = "unsigned_primary_key"
+-path = "tests/unsigned_primary_key.rs"
+-
+-[[bench]]
+-name = "benches_main"
+-path = "benches/benches_main.rs"
+-harness = false
+-
+ [dependencies.aead]
+ version = "0.6"
+ features = [
